@@ -7,13 +7,19 @@
 use countdown_tui::{app::App, ui};
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
 use ratatui::DefaultTerminal;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::time::Duration;
 
 /// 事件轮询间隔：倒计时按秒刷新，250ms 足够跟手且不空转 CPU
 const POLL: Duration = Duration::from_millis(250);
 
 fn main() -> std::io::Result<()> {
+    // 无 TTY（被启动器/脚本以非交互方式拉起、输出被重定向）时干净退出：
+    // ratatui::init() 对初始化失败是 panic，这里提前拦截成可读错误。
+    if !std::io::stdout().is_terminal() {
+        eprintln!("countdown-tui: 需要在交互式终端中运行（stdout 不是 TTY）");
+        std::process::exit(1);
+    }
     let mut terminal = ratatui::init();
     let result = run(&mut terminal);
     ratatui::restore();
