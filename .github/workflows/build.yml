@@ -1,0 +1,143 @@
+# countdown-tui 跨平台构建：
+# - 普通 push / PR：格式 + lint + 测试 + 六目标编译检查（不上传产物）
+# - 打 v* 标签：六目标构建 → 打包 → SHA256SUMS → 自动创建 GitHub Release
+#
+# 目标矩阵（6 个）：
+#   Linux  2：x86_64 / aarch64（cross 容器编译，旧 glibc，产物兼容老发行版）
+#   Windows 2：x86_64（windows-latest）/ aarch64（windows-11-arm，公共仓库免费）
+#   macOS  2：x86_64 / aarch64（macos-15 单 runner 出两个 darwin 目标，避开 x86_64 runner 弃用）
+#
+# 依赖树为纯 Rust，无需容器里装额外 C 库。
+# fail-fast: false：单目标失败不打断其余目标构建；但 Release 需要全部成功才发布，
+# 不会产生不完整的 Release。
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BIN_NAME: countdown-tui
+
+jobs:
+  quality:
+    name: fmt / clippy / test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test
+
+  build:
+    name: ${{ matrix.target }}
+    needs: quality
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # ---- Linux（cross 编译，旧 glibc）----
+          - { target: x86_64-unknown-linux-gnu,  os: ubuntu-24.04, cross: true, archive: tar.gz }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04, cross: true, archive: tar.gz }
+          # ---- Windows ----
+          - { target: x86_64-pc-windows-msvc,    os: windows-latest,  archive: zip }
+          - { target: aarch64-pc-windows-msvc,   os: windows-11-arm,  archive: zip }
+          # ---- macOS（arm64 runner 出两个 darwin 目标）----
+          - { target: x86_64-apple-darwin,       os: macos-15, archive: tar.gz }
+          - { target: aarch64-apple-darwin,      os: macos-15, archive: tar.gz }
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install cross
+        if: matrix.cross
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cross
+
+      - name: Build (cross)
+        if: matrix.cross
+        run: cross build --release --target ${{ matrix.target }} --locked
+
+      - name: Build
+        if: ${{ !matrix.cross }}
+        run: cargo build --release --target ${{ matrix.target }} --locked
+
+      - name: Package (tar.gz)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          staging="${{ env.BIN_NAME }}-${{ matrix.target }}"
+          mkdir "$staging"
+          cp "target/${{ matrix.target }}/release/${{ env.BIN_NAME }}" "$staging/"
+          cp README.md LICENSE "$staging/"
+          tar -czf "$staging.tar.gz" "$staging"
+
+      - name: Package (zip)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $staging = "${{ env.BIN_NAME }}-${{ matrix.target }}"
+          New-Item -ItemType Directory $staging | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/${{ env.BIN_NAME }}.exe" $staging/
+          Copy-Item README.md, LICENSE $staging/
+          Compress-Archive -Path $staging -DestinationPath "$staging.zip"
+
+      # 平时 push/PR 不上传产物，只有打标签时才传给 release 用
+      - name: Upload artifact
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.BIN_NAME }}-${{ matrix.target }}
+          path: ${{ env.BIN_NAME }}-${{ matrix.target }}.*
+          if-no-files-found: error
+
+  release:
+    name: Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [quality, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: cd dist && sha256sum *.tar.gz *.zip > SHA256SUMS
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/SHA256SUMS
+          fail_on_unmatched_files: true
+          generate_release_notes: true
